@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-03
+
 ### Added
 - **Small dense linear solvers** in `linear_solvers.hpp` (included by `vector_math.hpp`), header-only, for `float` and `double`. Each comes in two forms: fixed size on `Mat<T,N,N>` / `Vec<T,N>` returning `std::optional` (so `Matrix3`, `Matrix4` and any `Mat<T,N,N>` work), and runtime size on caller-owned row-major buffers (`A[r*n + c]`) for systems whose size is only known at run time (e.g. a pose graph).
   - `choleskySolve` (symmetric positive definite; reads only the lower triangle), plus `choleskyDecompose` / `choleskySubstitute` to reuse a factor.
