@@ -21,6 +21,7 @@ Each module is designed to work standalone, but integrates seamlessly into the e
 - `Quaternion<T>` with Hamilton product, slerp, axis-angle, and vector rotation
 - Rich vector API: dot, cross, distance, angle, reflect, lerp, clamp, floor/ceil/round, component-wise ops
 - Rich matrix API: determinant, inverse, TRS compose/decompose helpers, row/column access
+- Small dense solvers (`linear_solvers.hpp`) for any `Mat<T, N, N>` or runtime-size row-major buffers: Cholesky, LDLᵀ, LU with partial pivoting, generic inverse, symmetric eigen-decomposition (Jacobi), and a truncated symmetric solve for ill-conditioned least squares
 - Full Doxygen documentation on all public APIs
 - Namespace: `systems::leal::vector_math`
 

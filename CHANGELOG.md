@@ -2,6 +2,15 @@
 
 ## [Unreleased]
 
+### Added
+- **Small dense linear solvers** in `linear_solvers.hpp` (included by `vector_math.hpp`), header-only, for `float` and `double`. Each comes in two forms: fixed size on `Mat<T,N,N>` / `Vec<T,N>` returning `std::optional` (so `Matrix3`, `Matrix4` and any `Mat<T,N,N>` work), and runtime size on caller-owned row-major buffers (`A[r*n + c]`) for systems whose size is only known at run time (e.g. a pose graph).
+  - `choleskySolve` (symmetric positive definite; reads only the lower triangle), plus `choleskyDecompose` / `choleskySubstitute` to reuse a factor.
+  - `ldltSolve` (symmetric, no square roots, no pivoting).
+  - `luSolve` (general square, partial pivoting) and generic `inverted(Mat<T,N,N>)` / `invert(T*, n)`.
+  - `symmetricEigen`: cyclic Jacobi; eigenvalues ascending, unit eigenvectors as columns (`SymmetricEigen::vector(i)`).
+  - `symmetricPseudoSolve`: minimum-norm solve keeping only eigen-directions with λ ≥ tolerance·λmax, for ill-conditioned least squares (e.g. ICP against a single wall).
+  - Requested by campello_scanner (contribution C1): 6×6 ICP normal equations, 3×3 plane fits, pose-graph solves.
+
 ## [0.7.0] - 2026-11-20
 
 ### Changed
