@@ -5,6 +5,7 @@
 #include <gtest/gtest.h>
 #include <vector_math/vector_math.hpp>
 #include <vector_math/vector2.hpp>
+#include <vector_math/matrix3.hpp>
 #include <vector_math/batch_transform.hpp>
 
 using namespace systems::leal::vector_math;
@@ -1318,6 +1319,230 @@ TEST(BatchTransformDouble, InPlaceTransformWorks) {
 
     expectNear(data[0], Vector4d(2.0, 6.0, 12.0, 1.0), DOUBLE_EPS);
     expectNear(data[1], Vector4d(-2.0, 1.5, 8.0, 1.0), DOUBLE_EPS);
+}
+
+// ============================================================
+// Linear solvers (linear_solvers.hpp)
+// ============================================================
+
+namespace {
+    // Deterministic pseudo-random numbers in [-1, 1].
+    struct Lcg {
+        uint64_t s;
+        double next() {
+            s = s * 6364136223846793005ull + 1442695040888963407ull;
+            return double((s >> 11) & ((1ull << 53) - 1)) / double(1ull << 52) - 1.0;
+        }
+    };
+
+    // M Mᵀ + shift·I: symmetric positive definite for shift > 0.
+    template <uint32_t N>
+    Mat<double, N, N> randomSpd(uint64_t seed, double shift) {
+        Lcg rng{seed};
+        Mat<double, N, N> m;
+        for (uint32_t i = 0; i < N * N; ++i) m.data[i] = rng.next();
+        Mat<double, N, N> a = m * m.transpose();
+        for (uint32_t i = 0; i < N; ++i) a.data[i * N + i] += shift;
+        return a;
+    }
+
+    template <uint32_t N>
+    Vec<double, N> randomVec(uint64_t seed) {
+        Lcg rng{seed};
+        Vec<double, N> v;
+        for (uint32_t i = 0; i < N; ++i) v.data[i] = rng.next();
+        return v;
+    }
+
+    template <class T, uint32_t N>
+    Vec<T, N> mul(const Mat<T, N, N>& a, const Vec<T, N>& x) {
+        Vec<T, N> r;
+        for (uint32_t i = 0; i < N; ++i) {
+            T v = 0;
+            for (uint32_t k = 0; k < N; ++k) v += a.data[i * N + k] * x.data[k];
+            r.data[i] = v;
+        }
+        return r;
+    }
+}
+
+TEST(LinearSolvers, CholeskySolvesSpd6x6) {
+    const auto A = randomSpd<6>(1, 0.5);
+    const auto b = randomVec<6>(2);
+    const auto x = choleskySolve(A, b);
+    ASSERT_TRUE(x.has_value());
+    expectNear(mul(A, *x), b, 1e-12);
+}
+
+TEST(LinearSolvers, CholeskyReadsOnlyLowerTriangle) {
+    auto A = randomSpd<4>(3, 0.5);
+    const auto b = randomVec<4>(4);
+    const auto expected = choleskySolve(A, b);
+    for (uint32_t r = 0; r < 4; ++r)
+        for (uint32_t c = r + 1; c < 4; ++c) A.data[r * 4 + c] = 123.0;  // garbage above the diagonal
+    const auto x = choleskySolve(A, b);
+    ASSERT_TRUE(x.has_value());
+    expectNear(*x, *expected, 1e-14);
+}
+
+TEST(LinearSolvers, CholeskyRejectsNonPositiveDefinite) {
+    Mat<double, 3, 3> A;  // eigenvalues 1, 1, -1
+    A.data[0] = 1; A.data[4] = 1; A.data[8] = -1;
+    EXPECT_FALSE(choleskySolve(A, Vec<double, 3>(1.0)).has_value());
+    Mat<double, 3, 3> singular;  // all zero
+    EXPECT_FALSE(choleskySolve(singular, Vec<double, 3>(1.0)).has_value());
+}
+
+TEST(LinearSolvers, LdltSolvesSpdAndIndefinite) {
+    const auto A = randomSpd<5>(5, 0.5);
+    const auto b = randomVec<5>(6);
+    const auto x = ldltSolve(A, b);
+    ASSERT_TRUE(x.has_value());
+    expectNear(mul(A, *x), b, 1e-12);
+
+    // Symmetric indefinite with non-zero leading minors: diag(2, -3) + off-diagonal 1.
+    Mat<double, 2, 2> S;
+    S.data[0] = 2; S.data[1] = 1; S.data[2] = 1; S.data[3] = -3;
+    Vec<double, 2> c; c.data[0] = 1; c.data[1] = 2;
+    const auto y = ldltSolve(S, c);
+    ASSERT_TRUE(y.has_value());
+    expectNear(mul(S, *y), c, 1e-14);
+}
+
+TEST(LinearSolvers, LuSolvesGeneralAndNeedsPivoting) {
+    // Zero in the first pivot position: fails without row exchange.
+    Mat<double, 3, 3> A;
+    const double a[9] = {0, 2, 1, 1, 1, 0, 3, 0, 1};
+    std::copy(a, a + 9, A.data);
+    Vec<double, 3> b; b.data[0] = 3; b.data[1] = 2; b.data[2] = 4;
+    const auto x = luSolve(A, b);
+    ASSERT_TRUE(x.has_value());
+    expectNear(mul(A, *x), b, 1e-14);
+}
+
+TEST(LinearSolvers, LuRejectsSingular) {
+    Mat<double, 3, 3> A;  // third row = first + second
+    const double a[9] = {1, 2, 3, 4, 5, 6, 5, 7, 9};
+    std::copy(a, a + 9, A.data);
+    EXPECT_FALSE(luSolve(A, Vec<double, 3>(1.0)).has_value());
+    EXPECT_FALSE(inverted(A).has_value());
+}
+
+TEST(LinearSolvers, InvertedTimesOriginalIsIdentity) {
+    Lcg rng{7};
+    Mat<double, 5, 5> A;
+    for (uint32_t i = 0; i < 25; ++i) A.data[i] = rng.next();
+    for (uint32_t i = 0; i < 5; ++i) A.data[i * 5 + i] += 3.0;  // well conditioned
+    const auto inv = inverted(A);
+    ASSERT_TRUE(inv.has_value());
+    const auto I = A * *inv;
+    for (uint32_t r = 0; r < 5; ++r)
+        for (uint32_t c = 0; c < 5; ++c) EXPECT_NEAR(I.data[r * 5 + c], r == c ? 1.0 : 0.0, 1e-13);
+}
+
+TEST(LinearSolvers, InvertedMatchesMatrix4Inverted) {
+    const Matrix4<double> m = Matrix4<double>::translate(Vector3<double>(1.0, -2.0, 3.0)) *
+                              Matrix4<double>::scale(Vector3<double>(2.0, 0.5, 4.0));
+    const auto inv = inverted(m);  // a Matrix4 deduces as Mat<double, 4, 4>
+    ASSERT_TRUE(inv.has_value());
+    const Matrix4<double> expected = m.inverted();
+    for (uint32_t i = 0; i < 16; ++i) EXPECT_NEAR(inv->data[i], expected.data[i], 1e-14);
+}
+
+TEST(LinearSolvers, SymmetricEigenReconstructsAndSorts) {
+    const auto A = randomSpd<6>(8, -0.2);  // may be indefinite: fine for eigen
+    const auto e = symmetricEigen(A);
+    for (uint32_t i = 0; i + 1 < 6; ++i) EXPECT_LE(e.values.data[i], e.values.data[i + 1]);
+    // V diag(λ) Vᵀ == A and Vᵀ V == I
+    for (uint32_t r = 0; r < 6; ++r)
+        for (uint32_t c = 0; c < 6; ++c) {
+            double a = 0.0, o = 0.0;
+            for (uint32_t k = 0; k < 6; ++k) {
+                a += e.vectors.data[r * 6 + k] * e.values.data[k] * e.vectors.data[c * 6 + k];
+                o += e.vectors.data[k * 6 + r] * e.vectors.data[k * 6 + c];
+            }
+            EXPECT_NEAR(a, A.data[r * 6 + c], 1e-12);
+            EXPECT_NEAR(o, r == c ? 1.0 : 0.0, 1e-12);
+        }
+    // Each column is an eigenvector: A v = λ v
+    for (uint32_t i = 0; i < 6; ++i) expectNear(mul(A, e.vector(i)), e.vector(i) * e.values.data[i], 1e-12);
+}
+
+TEST(LinearSolvers, SymmetricEigenPlaneNormalIsSmallest) {
+    // Covariance of points on the plane z = 0 (spread in x and y): the
+    // smallest eigenvector is the plane normal.
+    Matrix3<double> C;
+    C.data[0] = 4.0; C.data[1] = 1.0; C.data[3] = 1.0; C.data[4] = 2.0;
+    const auto e = symmetricEigen(C);
+    EXPECT_NEAR(e.values.data[0], 0.0, 1e-15);
+    EXPECT_NEAR(std::abs(e.vector(0).data[2]), 1.0, 1e-15);
+}
+
+TEST(LinearSolvers, SymmetricEigenFloat) {
+    Mat<float, 2, 2> A;
+    A.data[0] = 2.0f; A.data[1] = 1.0f; A.data[2] = 1.0f; A.data[3] = 2.0f;
+    const auto e = symmetricEigen(A);
+    EXPECT_NEAR(e.values.data[0], 1.0f, FLOAT_EPS);
+    EXPECT_NEAR(e.values.data[1], 3.0f, FLOAT_EPS);
+}
+
+TEST(LinearSolvers, PseudoSolveIgnoresUnconstrainedDirections) {
+    // ICP-like normal equations constraining only x and y: z is free.
+    Mat<double, 3, 3> A;
+    A.data[0] = 2.0; A.data[4] = 1.0; A.data[8] = 1e-12;
+    Vec<double, 3> b; b.data[0] = 2.0; b.data[1] = 3.0; b.data[2] = 1.0;
+    const auto x = symmetricPseudoSolve(A, b, 1e-3);
+    ASSERT_TRUE(x.has_value());
+    EXPECT_NEAR(x->data[0], 1.0, 1e-14);
+    EXPECT_NEAR(x->data[1], 3.0, 1e-14);
+    EXPECT_NEAR(x->data[2], 0.0, 1e-14);  // a plain solve would give 1e12
+
+    // Full rank and tolerance 0: same as an exact solve.
+    const auto S = randomSpd<4>(9, 0.5);
+    const auto c = randomVec<4>(10);
+    const auto y = symmetricPseudoSolve(S, c, 0.0);
+    ASSERT_TRUE(y.has_value());
+    expectNear(mul(S, *y), c, 1e-12);
+
+    EXPECT_FALSE(symmetricPseudoSolve(Mat<double, 3, 3>(), b, 1e-3).has_value());
+}
+
+TEST(LinearSolvers, RuntimeSizeCholeskyMatchesLu) {
+    // A pose-graph-sized system (runtime n): Cholesky and LU agree.
+    constexpr uint32_t n = 60;
+    Lcg rng{11};
+    std::vector<double> m(n * n), A(n * n, 0.0), b(n);
+    for (auto& v : m) v = rng.next();
+    for (uint32_t r = 0; r < n; ++r)
+        for (uint32_t c = 0; c < n; ++c) {
+            for (uint32_t k = 0; k < n; ++k) A[r * n + c] += m[r * n + k] * m[c * n + k];
+            if (r == c) A[r * n + c] += 1.0;
+        }
+    for (auto& v : b) v = rng.next();
+
+    std::vector<double> A1 = A, x1 = b, A2 = A, x2 = b, A3 = A, x3 = b;
+    ASSERT_TRUE(choleskySolve(A1.data(), x1.data(), n));
+    ASSERT_TRUE(luSolve(A2.data(), x2.data(), n));
+    ASSERT_TRUE(ldltSolve(A3.data(), x3.data(), n));
+    for (uint32_t i = 0; i < n; ++i) {
+        EXPECT_NEAR(x1[i], x2[i], 1e-9);
+        EXPECT_NEAR(x3[i], x2[i], 1e-9);
+    }
+    // Residual of the Cholesky solution.
+    for (uint32_t r = 0; r < n; ++r) {
+        double v = 0.0;
+        for (uint32_t k = 0; k < n; ++k) v += A[r * n + k] * x1[k];
+        EXPECT_NEAR(v, b[r], 1e-10);
+    }
+
+    std::vector<double> inv = A;
+    ASSERT_TRUE(invert(inv.data(), n));
+    for (uint32_t r = 0; r < n; ++r)
+        for (uint32_t c = 0; c < n; ++c) {
+            double v = 0.0;
+            for (uint32_t k = 0; k < n; ++k) v += A[r * n + k] * inv[k * n + c];
+            EXPECT_NEAR(v, r == c ? 1.0 : 0.0, 1e-9);
+        }
 }
 
 int main(int argc, char **argv) {
